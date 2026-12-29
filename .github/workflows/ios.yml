@@ -1,0 +1,206 @@
+# A Godot game's iPhone build on a GitHub Mac (2026-12-29, City Circuit
+# Zombie Blast; the user: "yes, set up the iphone build for zombie blast", "if
+# our zombie blast code needs to be in a public repo to get github to build it
+# ... then encrypt our code").
+#
+# Pushed as .github/workflows/ios.yml into the game's public build repo
+# (trevorcro/trulysuite-<short>-ios-kernel) by tools\godot\godot_ios_build.ps1,
+# which also starts it. Nothing of the game is in the repo: the PC exports the
+# game's Xcode project with Godot, and puts it ENCRYPTED in the repo's release
+# named "kernel", as two files:
+#   - game: the game itself (its .pck, the Xcode project and its folder),
+#     a new file every build;
+#   - libs: Godot's own libraries for iPhone (the .xcframework folders),
+#     sent once per Godot version.
+# Both are a .tar.gz, then 16-byte IV + AES-256-CBC (PKCS7) with the repo's
+# TRULY_KERNEL_KEY secret: the Truly apps' kernel format
+# (tools\apple\kernel.ps1 Protect-KernelFile, use_kernel.sh).
+#
+# The Mac opens them, signs with the Truly iPhone signing secrets (the same
+# as tools\apple\apple_build.yml: the saved Apple Development certificate,
+# and the App Store Connect key through which Xcode registers the App ID and
+# makes the profiles), and makes the ad hoc .ipa for the registered iPhones.
+# It goes into a GitHub Release of this repo with its install manifest, and
+# serverws is told (publish_build.py, ipa_manifest.py in .github/scripts;
+# build rules 12 and 16). Named TrulySuite-<name>-iOS.ipa and .plist: that is
+# the name the iPhone beta page lists (serverws BuildEndpoints
+# PublishedIphoneAppsAsync). Nothing goes to TestFlight or the App Store
+# (build rule 27).
+#
+# An Intel Mac, as every iPhone build (build rule 25).
+name: Godot iPhone build
+
+on:
+  workflow_dispatch:
+    inputs:
+      game:
+        description: The encrypted game file in the release named kernel
+        type: string
+        required: true
+      libs:
+        description: The encrypted Godot libraries file in the release named kernel
+        type: string
+        required: true
+      xcode:
+        description: The Xcode project's and scheme's name (CityCircuitZombieBlast)
+        type: string
+        required: true
+      name:
+        description: The download's name (ZombieBlast makes TrulySuite-ZombieBlast-iOS.ipa)
+        type: string
+        required: true
+      short:
+        description: The app's short name on trulysuite.com (zombieblast)
+        type: string
+        required: true
+      version:
+        description: The version people see (1.0.29)
+        type: string
+        required: true
+      build:
+        description: The build number (29)
+        type: string
+        required: true
+      publish:
+        description: Publish the ad hoc .ipa on trulysuite.com (false sends it private)
+        type: string
+        default: 'true'
+
+permissions:
+  # write: the .ipa goes into a GitHub Release of this repo (publish_build.py).
+  contents: write
+
+jobs:
+  iphone:
+    runs-on: macos-26-intel
+    # The build plus up to an hour publishing the .ipa.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      # Godot's libraries first, then the game over them, into game/.
+      - name: The game (encrypted build input)
+        env:
+          TRULY_KERNEL_KEY: ${{ secrets.TRULY_KERNEL_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          GAME: ${{ inputs.game }}
+          LIBS: ${{ inputs.libs }}
+          XCODE_NAME: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TRULY_KERNEL_KEY:-}" ]; then echo "No TRULY_KERNEL_KEY secret: the game cannot be opened."; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/in" game
+          gh release download kernel -R "$GITHUB_REPOSITORY" -p "$LIBS" -p "$GAME" -D "$RUNNER_TEMP/in"
+          for f in "$LIBS" "$GAME"; do
+            IV=$(head -c 16 "$RUNNER_TEMP/in/$f" | od -An -tx1 | tr -d ' \n')
+            tail -c +17 "$RUNNER_TEMP/in/$f" | openssl enc -d -aes-256-cbc -K "$TRULY_KERNEL_KEY" -iv "$IV" | tar -xzf - -C game
+            rm -f "$RUNNER_TEMP/in/$f"
+          done
+          test -d "game/$XCODE_NAME.xcodeproj"
+          test -f "game/$XCODE_NAME.pck"
+          du -sh game
+
+      - name: API key
+        env:
+          KEY: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          if [ -z "$KEY" ]; then echo "No ASC_KEY_P8_BASE64 secret"; exit 1; fi
+          echo "$KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+
+      # The one saved Apple Development certificate, as apple_build.yml: with
+      # it in the keychain Xcode signs the archive and makes no new one.
+      - name: Saved development certificate
+        env:
+          P12: ${{ secrets.IOS_DEV_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_DEV_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "No IOS_DEV_P12_BASE64 secret"; exit 1; fi
+          KC="$RUNNER_TEMP/truly.keychain-db"
+          KCP=$(openssl rand -hex 16)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/dev.p12"
+          security create-keychain -p "$KCP" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCP" "$KC"
+          security import "$RUNNER_TEMP/dev.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCP" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/dev.p12"
+          security find-identity -v -p codesigning "$KC" | sed -E 's/[0-9A-F]{40}/<id>/'
+
+      # Godot writes the team as it is in the game's export settings (a
+      # placeholder) and "Apple Distribution" for a release: both are set
+      # here instead, with the version and build number of this build.
+      - name: Archive
+        env:
+          TEAM: ${{ secrets.IOS_TEAM_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          XCODE_NAME: ${{ inputs.xcode }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          xcodebuild -project "game/$XCODE_NAME.xcodeproj" -scheme "$XCODE_NAME" \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath build/game.xcarchive archive \
+            DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development" \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER" \
+            > "$RUNNER_TEMP/archive.log" 2>&1 || true
+          tail -40 "$RUNNER_TEMP/archive.log"
+          # A first build: its errors, wherever they are in the log.
+          grep -E "error:" "$RUNNER_TEMP/archive.log" | sort -u | head -60 || true
+          test -d build/game.xcarchive
+
+      # The ad hoc .ipa (the registered iPhones) and its install manifest,
+      # into a GitHub Release of this repo; serverws is told where it is.
+      - name: Ad hoc .ipa on trulysuite.com
+        timeout-minutes: 60
+        env:
+          TEAM: ${{ secrets.IOS_TEAM_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          NAME: ${{ inputs.name }}
+          SHORT: ${{ inputs.short }}
+          BUILD: ${{ inputs.build }}
+          GH_TOKEN: ${{ github.token }}
+          BUILD_UPLOAD_TOKEN: ${{ secrets.BUILD_UPLOAD_TOKEN }}
+          BUILD_UPLOAD_URL: ${{ secrets.BUILD_UPLOAD_URL }}
+          BUILD_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/adhoc.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>release-testing</string>
+            <key>teamID</key><string>$TEAM</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>compileBitcode</key><false/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath build/game.xcarchive \
+            -exportOptionsPlist "$RUNNER_TEMP/adhoc.plist" -exportPath build/adhoc \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER"
+          OUT="TrulySuite-$NAME-iOS"
+          PUB="$RUNNER_TEMP/publish"; rm -rf "$PUB"; mkdir -p "$PUB"
+          cp build/adhoc/*.ipa "$PUB/$OUT.ipa"
+          ls -la "$PUB"
+          SITE="${BUILD_UPLOAD_URL:-https://trulysuite.com}"; SITE="${SITE%/}"
+          python3 -I "$GITHUB_WORKSPACE/.github/scripts/ipa_manifest.py" "$PUB/$OUT.ipa" "$PUB/$OUT.plist" "$SITE/downloads/$OUT.ipa"
+          python3 -I "$GITHUB_WORKSPACE/.github/scripts/publish_build.py" "$PUB" "$SHORT" ios "${{ github.run_id }}" "$BUILD"
+
+      - name: Forget the key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
+          security delete-keychain "$RUNNER_TEMP/truly.keychain-db" 2>/dev/null || true
