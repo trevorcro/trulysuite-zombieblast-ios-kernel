@@ -99,8 +99,13 @@ jobs:
           gh release download kernel -R "$GITHUB_REPOSITORY" -p "$LIBS" -p "$GAME" -D "$RUNNER_TEMP/in"
           for f in "$LIBS" "$GAME"; do
             IV=$(head -c 16 "$RUNNER_TEMP/in/$f" | od -An -tx1 | tr -d ' \n')
-            tail -c +17 "$RUNNER_TEMP/in/$f" | openssl enc -d -aes-256-cbc -K "$TRULY_KERNEL_KEY" -iv "$IV" | tar -xzf - -C game
+            # dd steps over the IV and cat sends the rest: macOS's own
+            # `tail -c +17` copies a byte at a time (run 1 spent over 6
+            # minutes in this step, 2026-12-29).
+            { dd bs=16 count=1 of=/dev/null 2>/dev/null; cat; } < "$RUNNER_TEMP/in/$f" \
+              | openssl enc -d -aes-256-cbc -K "$TRULY_KERNEL_KEY" -iv "$IV" | tar -xzf - -C game
             rm -f "$RUNNER_TEMP/in/$f"
+            echo "$(date +%T) opened $f"
           done
           test -d "game/$XCODE_NAME.xcodeproj"
           test -f "game/$XCODE_NAME.pck"
