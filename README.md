@@ -1,6 +1,6 @@
-# City Circuit Zombie Blast — iPhone build repository
+# Grand Heist Zombie Blast — iPhone build repository
 
-This repository exists solely to build the City Circuit Zombie Blast iPhone application on a
+This repository exists solely to build the Grand Heist Zombie Blast iPhone application on a
 hosted build service. It is not an open-source project.
 
 All rights reserved. See [LICENSE.txt](LICENSE.txt). No right to use,
