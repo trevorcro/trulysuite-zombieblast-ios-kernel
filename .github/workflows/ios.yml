@@ -42,7 +42,7 @@ on:
         type: string
         required: true
       xcode:
-        description: The Xcode project's and scheme's name (CityCircuitZombieBlast)
+        description: The Xcode project's and scheme's name (GrandHeistZombieBlast)
         type: string
         required: true
       name:
